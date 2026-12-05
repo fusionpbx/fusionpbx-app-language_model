@@ -36,7 +36,7 @@
 	$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
 	$apps[$x]['default_settings'][$y]['default_setting_value'] = "ollama";
 	$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
-	$apps[$x]['default_settings'][$y]['default_setting_description'] = "Language Model engine. Options: ollama, openai, inworld, llama";
+	$apps[$x]['default_settings'][$y]['default_setting_description'] = "Language Model engine. Options: ollama, openai, inworld, llama, unsloth, local";
 	$y++;
 	$apps[$x]['default_settings'][$y]['default_setting_uuid'] = "c212e66f-b799-4014-8964-5bc88b2cda21";
 	$apps[$x]['default_settings'][$y]['default_setting_category'] = "language_model";
@@ -53,5 +53,13 @@
 	$apps[$x]['default_settings'][$y]['default_setting_value'] = "";
 	$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 	$apps[$x]['default_settings'][$y]['default_setting_description'] = "Language Model API URL";
+	$y++;
+	$apps[$x]['default_settings'][$y]['default_setting_uuid'] = "b7e4d2a9-5c3f-4e81-a6d0-9f2b7c4e1a53";
+	$apps[$x]['default_settings'][$y]['default_setting_category'] = "language_model";
+	$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "debug_log";
+	$apps[$x]['default_settings'][$y]['default_setting_name'] = "boolean";
+	$apps[$x]['default_settings'][$y]['default_setting_value'] = "false";
+	$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
+	$apps[$x]['default_settings'][$y]['default_setting_description'] = "Log language model prompts and API errors to /var/log/fusionpbx/language_model_debug.log. Off by default: prompts may contain personal data. The log is capped at 5 MB.";
 	$y++;
 

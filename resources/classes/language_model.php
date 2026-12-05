@@ -8,6 +8,13 @@
 class language_model {
 
 	/**
+	 * Shared, non-engine classes that live in this directory. They match the
+	 * language_model_*.php engine pattern but are implementation bases, not
+	 * dispatchable engines (the chat() base of the OpenAI-compatible engines).
+	 */
+	const SHARED_CLASSES = ['openai_compat'];
+
+	/**
 	 * declare private variables
 	 */
 	private $api_key;
@@ -22,7 +29,7 @@ class language_model {
 	 * called when the object is created
 	 *
 	 * @param bool   $stream use the streaming endpoints when true
-	 * @param string $engine override the configured engine (ollama, openai, inworld, llama, local)
+	 * @param string $engine override the configured engine (ollama, openai, inworld, llama, unsloth, local)
 	 */
 	public function __construct($stream = false, string $engine = '') {
 		//prepare to use the settings object
@@ -37,8 +44,11 @@ class language_model {
 		//an explicit engine wins; otherwise use the one configured in the settings
 		$engine = $engine !== '' ? $engine : (string)$settings->get('language_model', 'engine', '');
 
-		//only known engines are valid (prevents class injection via the engine name)
-		if (!in_array($engine, ['openai', 'ollama', 'inworld', 'llama', 'local'], true)) {
+		//the engine must name a language_model_<name>.php class file in this
+		//directory (prevents class injection via the engine name). Derived
+		//from the files on disk, so a new engine file is dispatchable without
+		//editing this class; shared base classes are never dispatchable.
+		if ($engine !== '' && (!preg_match('/^[a-z0-9_]+$/', $engine) || in_array($engine, self::SHARED_CLASSES, true) || !is_file(__DIR__ . '/language_model_' . $engine . '.php'))) {
 			$engine = '';
 		}
 		$this->engine = $engine;
@@ -61,8 +71,9 @@ class language_model {
 				$response = $object->get_models();
 				return $response;
 			}
+			return ['error' => 'engine ' . $this->engine . ' does not provide get_models'];
 		}
-		return [];
+		return ['error' => 'no language model engine configured'];
 	}
 
 	/**

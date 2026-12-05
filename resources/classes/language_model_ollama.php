@@ -32,6 +32,12 @@ class language_model_ollama implements language_model_interface {
 
 	// Callback function to handle streaming data
 	private function stream_callback($ch, $data) {
+		//the Stop button aborts the browser's fetch: when the client is
+		//gone, abort the curl transfer (returning 0) — the closed connection
+		//makes the model server cancel the generation
+		if (connection_aborted()) {
+			return 0;
+		}
 		// Process the data here (e.g., echo or write to a file)
 		echo $data; // Example: output the data as it is received
 		flush(); // Make sure the output is sent immediately
@@ -71,7 +77,7 @@ class language_model_ollama implements language_model_interface {
 		// IPv6 checks: ::1, fe80::/10, fc00::/7 and IPv4-mapped forms
 		if (strlen($packed) === 16) {
 			$first_byte = unpack('C', $packed)[1];
-			$second_byte = unpack('C', $packed, 1)[2];
+			$second_byte = unpack('C2', $packed)[2];
 			$is_loopback = ($packed === inet_pton('::1'));
 			$is_link_local = ($first_byte === 0xfe && ($second_byte & 0xc0) === 0x80);
 			$is_unique_local = (($first_byte & 0xfe) === 0xfc);
@@ -86,51 +92,67 @@ class language_model_ollama implements language_model_interface {
 
 		// IPv4 checks (also reached for unmapped IPv4-mapped IPv6 addresses)
 		if (strlen($packed) === 4) {
-			// 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 0.0.0.0/8
+			// 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 0.0.0.0/8, 100.64.0.0/10
 			$first_octet = unpack('C', $packed)[1];
-			$second_octet = unpack('C', $packed, 1)[2];
+			$second_octet = unpack('C2', $packed)[2];
 			if ($first_octet === 10
 				|| ($first_octet === 172 && $second_octet >= 16 && $second_octet <= 31)
 				|| ($first_octet === 192 && $second_octet === 168)
 				|| $first_octet === 127
 				|| ($first_octet === 169 && $second_octet === 254)
+				|| ($first_octet === 100 && $second_octet >= 64 && $second_octet <= 127)
 				|| $first_octet === 0) {
 				return '';
 			}
 		}
 
 		// Build the full URL with the resolved IP to prevent DNS-rebinding between check and fetch
-		$port = $parsed['host'] . ':' . ($parsed['port'] ?? ($parsed['scheme'] === 'https' ? 443 : 80));
-		$replacement = $ip . ':' . ($parsed['port'] ?? ($parsed['scheme'] === 'https' ? 443 : 80));
-		$safe_url = str_replace($parsed['host'], $ip, $url);
+		//CURLOPT_RESOLVE takes an array of "HOST:PORT:IP" entries (a string is a
+		//TypeError and an "IP:PORT" entry alone cannot be parsed, which silently
+		//disabled the pinning that prevents DNS rebinding)
+		$replacement = [$parsed['host'] . ':' . ($parsed['port'] ?? ($parsed['scheme'] === 'https' ? 443 : 80)) . ':' . $ip];
+		//Keep the hostname in the URL (an IP-substituted URL breaks TLS: no SNI
+		//and the certificate would not match the host), and pin the checked IP
+		//with CURLOPT_RESOLVE below so curl cannot re-resolve to another address
+		$safe_url = $url;
 
-		// If HTTPS, we need to set the Host header since the URL IP won't match the cert
 		$headers = [];
-		if (strtolower($parsed['scheme']) === 'https') {
-			$host_header = $parsed['host'] . (isset($parsed['port']) ? ':' . $parsed['port'] : '');
-			$headers[] = "Host: $host_header";
-			// Disable cert verification against IP (we validate the host via SNI below)
-			// Alternatively, skip IP-substitution for HTTPS and rely on the SSRF check above.
-			// For simplicity and safety, revert to original URL for HTTPS:
-			$safe_url = $url;
-		}
+
+		//Count the bytes as they arrive and abort when over the limit:
+		//CURLOPT_MAXFILESIZE only applies when the server sends Content-Length, so a
+		//chunked response (no header) would otherwise be read into memory without any
+		//limit
+		$bytes = 0;
+		$over_limit = false;
+		$content = '';
+		$writer = function ($ch, $data) use (&$bytes, &$over_limit, &$content, $max_bytes) {
+			$bytes += strlen($data);
+			if ($bytes > $max_bytes) {
+				$over_limit = true;
+				return 0; //abort the transfer
+			}
+			$content .= $data;
+			return strlen($data);
+		};
 
 		// Fetch with curl
 		$ch = curl_init();
 		curl_setopt_array($ch, [
 			CURLOPT_URL => $safe_url,
-			CURLOPT_RETURNTRANSFER => true,
-			CURLOPT_FOLLOWLOCATION => false,	   // No redirects (prevents bypass)
+			CURLOPT_RESOLVE => $replacement,	// Pin the resolved IP (prevents DNS-rebinding bypass)
+			CURLOPT_RETURNTRANSFER => false,
+			CURLOPT_WRITEFUNCTION => $writer,	// Enforce the size cap on chunked responses too
+			CURLOPT_FOLLOWLOCATION => false,	// No redirects (prevents bypass)
 			CURLOPT_CONNECTTIMEOUT => 5,
 			CURLOPT_TIMEOUT => 15,
-			CURLOPT_MAXFILESIZE => $max_bytes,	 // Hard cap on response size
+			CURLOPT_MAXFILESIZE => $max_bytes,	// Hard cap on response size
 			CURLOPT_HTTPHEADER => $headers,
 			CURLOPT_SSL_VERIFYPEER => true,
 			CURLOPT_SSL_VERIFYHOST => 2,
 		]);
 
-		$content = curl_exec($ch);
-		if (curl_errno($ch)) {
+		curl_exec($ch);
+		if ($over_limit || curl_errno($ch)) {
 			unset($ch);
 			return '';
 		}
@@ -143,6 +165,232 @@ class language_model_ollama implements language_model_interface {
 		}
 
 		return (string) $content;
+	}
+
+	/**
+	 * Parses a user prompt to detect a "read/open" intent and extract an optional URL.
+	 *
+	 * @param string $prompt       The raw user input text.
+	 * @param string|null $language ISO 639-1 code, or null to auto-detect.
+	 * @return array{
+	 *     intent: bool,
+	 *     url: string|null,
+	 *     language: string,
+	 *     matched_keywords: string[]
+	 * }
+	 */
+	public function parse_read_prompt(string $prompt, ?string $language = null): array {
+		$result = [
+			'intent'           => false,
+			'url'              => null,
+			'language'         => $language ?? 'auto',
+			'matched_keywords' => [],
+		];
+
+		if (trim($prompt) === '') {
+			return $result;
+		}
+
+		// Determine the language to use
+		$language = $language ?? $this->detect_language($prompt);
+		$result['language'] = $language;
+
+		// Collect keywords for that language (with fallbacks)
+		$keywords = $this->get_intent_keywords($language);
+
+		// Detect read, open, view intent words
+		$result['matched_keywords'] = $this->find_intent_keywords($prompt, $keywords);
+
+		// Language heuristics are imperfect, so if the detected language
+		// produced no match, fall back to the other known languages
+		if (empty($result['matched_keywords'])) {
+			foreach (['en', 'es', 'fr', 'de', 'it', 'pt', 'zh', 'ja', 'ko', 'nl'] as $fallback) {
+				if ($fallback === $language) {
+					continue;
+				}
+				$matches = $this->find_intent_keywords($prompt, $this->get_intent_keywords($fallback));
+				if (!empty($matches)) {
+					$result['matched_keywords'] = $matches;
+					$result['language'] = $fallback;
+					break;
+				}
+			}
+		}
+
+		if (empty($result['matched_keywords'])) {
+			return $result; // No intent detected
+		}
+
+		$result['intent'] = true;
+
+		// Extract an optional URL
+		$result['url'] = $this->extract_url($prompt);
+
+		return $result;
+	}
+
+	/**
+	 * Language-specific keyword sets (lowercase for matching)
+	 *
+	 * @return string[]  Regex-safe keyword patterns for the given language.
+	 */
+	public function get_intent_keywords(string $language): array {
+		$sets = [
+			'en' => [
+				'\bread\b', '\bopen\b', '\bview\b', '\blook at\b',
+				'\bcheck out\b', '\bbrowse\b', '\bshow me\b', '\bfetch\b',
+				'\bload\b', '\bdisplay\b', '\bget\b', '\bvisit\b',
+				'\bsee\b', '\bshow\b', '\bpull\b', '\bfetch me\b',
+			],
+			'es' => [
+				'\blee\b', '\bleer\b', '\babre\b', '\babrir\b',
+				'\bmira\b', '\bver\b', '\bvisita\b', '\bcarga\b',
+				'\bmostrame\b', '\bmuéstrame\b', '\bobtén\b', '\bobtener\b',
+				'\brecupera\b', '\brecuperar\b', '\bdescarga\b', '\btrae\b',
+			],
+			'fr' => [
+				'\blis\b', '\blire\b', '\bouvre\b', '\bouvrir\b',
+				'\bregarde\b', '\bvoir\b', '\bvisite\b', '\bcharge\b',
+				'\bmontre\b', '\bmoi\b', '\brécupère\b', '\brobtenir\b',
+				'\bdescends\b', '\bva voir\b', '\bregarde ce\b',
+			],
+			'de' => [
+				'\blies\b', '\blesen\b', '\böffne\b', '\böffnen\b',
+				'\bschau\b', '\banschau\b', '\bbesuche\b', '\blade\b',
+				'\bzeige\b', '\bmir\b', '\bhole\b', '\bholen\b',
+				'\bhole dir\b', '\bholt\b', '\brufe auf\b',
+			],
+			'it' => [
+				'\bleggi\b', '\bleggere\b', '\bapri\b', '\baprire\b',
+				'\bguarda\b', '\bvedi\b', '\bvisita\b', '\bcarica\b',
+				'\bmostrami\b', '\bottenere\b', '\bobtieni\b', '\brecupera\b',
+			],
+			'pt' => [
+				'\bleia\b', '\bler\b', '\babra\b', '\babrir\b',
+				'\bveja\b', '\bver\b', '\bvisite\b', '\bcarregue\b',
+				'\bmostra\b', '\bobtenha\b', '\bobter\b', '\brecupere\b',
+				'\bbusca\b',
+			],
+			'zh' => [
+				'读取', '打开', '查看', '看看', '浏览',
+				'获取', '加载', '显示', '访问', '拉取',
+			],
+			'ja' => [
+				'読み取る', '開く', '見る', '閲覧する',
+				'取得する', '表示する', '訪れる', '見せて',
+			],
+			'ko' => [
+				'읽어', '열어', '보기', '열람', '조회',
+				'가져오', '표시', '방문',
+			],
+			'nl' => [
+				'\bles\b', '\blesen\b', '\bopen\b', '\bopener\b',
+				'\bek\bbekijk\b', '\bekken\b', '\bzoek\b', '\bhaal\b',
+				'\btoon\b', '\btonen\b', '\bbezoek\b', '\blaad\b',
+			],
+		];
+
+		// Fallback: English keywords if language not in our list
+		return $sets[$language] ?? $sets['en'];
+	}
+
+	/**
+	 * Find which intent keywords appear in the prompt (case-insensitive).
+	 *
+	 * @param string[] $keywords  Array of regex fragments.
+	 * @return string[]           Human-readable matched terms.
+	 */
+	public function find_intent_keywords(string $text, array $keywords): array {
+		$matches = [];
+
+		foreach ($keywords as $pattern) {
+			// Wrap in a non-capturing group and anchor for word-boundary CJK
+			$regex = '/(?<=^|[\s.,!?;])' . $pattern . '(?=[\s.,!?;:)]|$)/iu';
+
+			if (preg_match($regex, $text, $m)) {
+				$matches[] = $m[0];
+			}
+		}
+
+		return $matches;
+	}
+
+	/**
+	 * Extract the first valid URL found in the text.
+	 * Supports http(s), ftp, and protocol-less domains.
+	 *
+	 * Normalizes to https:// if no scheme is present.
+	 * @param string $text  Input text to search for a URL.
+	 * @return string|null  The first matched URL, or null if none found.
+	 */
+	public function extract_url(string $text): ?string	{
+		$pattern = '/
+			(?:
+				(?:https?|ftp):\/\/
+				(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}
+				(?:\/[^\s<>"\'|^`]*)?
+			)
+			|
+			(?:
+				(?<![\w.-])
+				(?:www\.)?
+				(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}
+				(?:\/[^\s<>"\'|^`]*)?
+			)
+		/ix';
+
+		if (preg_match($pattern, $text, $m)) {
+			$url = $m[0];
+
+			// Normalise: if no scheme, prepend https://
+			if (!preg_match('/^[a-z]+:\/\//i', $url)) {
+				$url = 'https://' . $url;
+			}
+
+			return $url;
+		}
+
+		return null;
+	}
+
+	/**
+	 * Extract all valid URLs found in the text.
+	 * The Ollama engine uses the first URL only.
+	 *
+	 * @return string[] Array of normalised URLs (https:// prepended when missing)
+	 */
+	public function extract_urls(string $text): array {
+		$url = $this->extract_url($text);
+		return $url !== null ? [$url] : [];
+	}
+
+	// ---------------------------------------------------------------------------
+	// Simple language auto-detection (character-set heuristics)
+	// ---------------------------------------------------------------------------
+	public function detect_language(string $text): string {
+		// Strip URLs / domain-like tokens first, since TLDs (e.g. .com, .de, .pt)
+		// otherwise cause false positives in the word-based heuristics
+		$text = preg_replace('/[a-z0-9-]+(?:\\.[a-z0-9-]+)*\\.[a-z]{2,}(?:\\/[^\\s]*)?/i', ' ', $text);
+
+		$checks = [
+			'zh' => '/[\x{4e00}-\x{9fff}]/u',
+			'ja' => '/[\x{3040}-\x{309f}\x{30a0}-\x{30ff}]/u',
+			'ko' => '/[\x{ac00}-\x{d7af}]/u',
+			'de' => '/(ä|ö|ü|ß)/iu',
+			'fr' => '/(\bje\b|\bvous\b|\bles\b|\bune\b|\bêtre\b|é|à|ç)/iu',
+			'es' => '/(\blos\b|\bunas\b|\bcon\b|\bpor\b|\bqué\b|ñ)/iu',
+			'pt' => '/(\bos\b|\bumas\b|\bcom\b|\bpelo\b|\bé\b|\bvocê\b)/iu',
+			'it' => '/(\bel\b|\bli\b|\bcon\b|\bdella\b|\bessere\b)/iu',
+			'nl' => '/(\bhet\b|\bmet\b|\bvoor\b|\bde\b|\ben\b)/iu',
+		];
+
+		foreach ($checks as $lang => $regex) {
+			if (preg_match($regex, $text)) {
+				return $lang;
+			}
+		}
+
+		return 'en'; // default fallback
 	}
 
 	public function get_models() : array {
@@ -168,22 +416,20 @@ class language_model_ollama implements language_model_interface {
 
 		// Set curl options
 		curl_setopt($ch, CURLOPT_URL, $api_url);
-		if (!empty($json_data)) {
-			curl_setopt($ch, CURLOPT_POST, true);
-			curl_setopt($ch, CURLOPT_POSTFIELDS, $json_data);
-		}
 		curl_setopt($ch, CURLOPT_HTTPHEADER, array(
 			"Content-Type: application/json"
 		));
+		//Verify the TLS peer certificate (credentials must not traverse
+		//unverified TLS)
+		curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+		curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
 
 		// Set timeouts
 		curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
 		curl_setopt($ch, CURLOPT_TIMEOUT, 5);
 
 		// Enable verbose output for debugging
-		curl_setopt($ch, CURLOPT_VERBOSE, true);
-		//$verbose_Log = fopen("curl_verbose_log.txt", "w");
-		//curl_setopt($ch, CURLOPT_STDERR, $verbose_Log);
+		//Verbose output stays off: it would echo the request headers (including the Authorization header) into the web-server error log
 
 		curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 
@@ -193,18 +439,11 @@ class language_model_ollama implements language_model_interface {
 		// Check for errors
 		if (curl_errno($ch)) {
 			$response = [];
-			$response['error']['error_message'] = curl_error($ch)."\n";
-			$response['error']['error_code'] = curl_errno($ch)."\n";
+			$response['error'] = curl_error($ch) . ' (' . curl_errno($ch) . ')';
 			return $response;
 		}
 
-		// Output debugging info
-		//echo "Debug Info:\n";
-		//print_r($debug_info);
-
 		// Output raw response
-		//echo "\nRaw Response:\n" . $response . "\n";
-		//exit;
 
 		// Decode and display JSON response if valid
 		if (json_last_error() === JSON_ERROR_NONE) {
@@ -223,7 +462,6 @@ class language_model_ollama implements language_model_interface {
 		unset($ch);
 
 		// Close verbose log file
-		//fclose($verbose_Log);
 
 		return $response;
 	}
@@ -346,7 +584,6 @@ class language_model_ollama implements language_model_interface {
 		}
 
 		// Debug info
-		//file_put_contents('/tmp/request.log', implode(' ', $data));
 
 		// Convert data to JSON
 		if (!empty($data)) {
@@ -365,25 +602,22 @@ class language_model_ollama implements language_model_interface {
 		curl_setopt($ch, CURLOPT_HTTPHEADER, array(
 			"Content-Type: application/json"
 		));
+		//Verify the TLS peer certificate (credentials must not traverse
+		//unverified TLS)
+		curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+		curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
 
 		// Set timeouts
 		curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
 		curl_setopt($ch, CURLOPT_TIMEOUT, 300);
 
 		// Enable verbose output for debugging
-		curl_setopt($ch, CURLOPT_VERBOSE, true);
-		//$verbose_Log = fopen("curl_verbose_log.txt", "w");
-		//curl_setopt($ch, CURLOPT_STDERR, $verbose_Log);
+		//Verbose output stays off: it would echo the request headers (including the Authorization header) into the web-server error log
 
 		// Stream the response
 		if ($stream) {
 			curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
 			curl_setopt($ch, CURLOPT_WRITEFUNCTION, array($this, 'stream_callback'));
-			//curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $data) {
-			//	echo $data;
-			//	flush();
-			//	ob_flush();
-			//});
 		} else {
 			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 		}
@@ -406,16 +640,10 @@ class language_model_ollama implements language_model_interface {
 			if (curl_errno($ch)) {
 				echo "error ". curl_error($ch)."\n";
 				echo "error code ".curl_errno($ch)."\n";
-				return false;
+				return ''; //contract: '' on failure (transport error)
 			}
 
-			// Output debugging info
-			//echo "Debug Info:\n";
-			//print_r($debug_info);
-
 			// Output raw response
-			//echo "\nRaw Response:\n" . $response . "\n";
-			//exit;
 
 			// Decode the JSON response envelope returned by /api/generate
 			// The model response is returned as-is in the "response" key,
@@ -427,29 +655,13 @@ class language_model_ollama implements language_model_interface {
 				&& is_string($decoded_response['response'])) {
 				$response = $decoded_response['response'];
 			}
+			else {
+				$response = ''; //contract: '' on failure (undecodable body or error envelope)
+			}
 		}
 
 		// Close curl session
 		unset($ch);
-
-		//close verbose log file
-		//fclose($verbose_Log);
-
-		/*
-		// show the result when there is an error
-		if ($http_code == 200) {
-			$response_array = json_decode($response, true);
-			return urldecode($response_array['data']['translations'][0]['translatedText']);
-		}
-		else {
-			echo "error ".$error."\n";
-			echo "http_code ".$http_code."\n";
-			if (strlen($response) < 500) {
-				view_array(json_decode($response, true));
-			}
-			exit;
-		}
-		*/
 
 		return $response;
 	}
@@ -483,7 +695,11 @@ class language_model_ollama implements language_model_interface {
 	 * @param string $model    Ollama model name
 	 * @param array  $messages Messages in Ollama /api/chat format:
 	 *                         ['role' => ..., 'content' => ..., 'name'?, 'tool_calls'?, 'images'?]
-	 * @param array|null $tools Ollama 'tools' array (function schemas) or null
+	 * @param array|null $tools Tool definitions in either the canonical OpenAI
+	 *                         form (['type' => 'function', 'function' => [...]])
+	 *                         or Ollama's flat form (['name', 'description',
+	 *                         'parameters']); both are normalized to the flat
+	 *                         shape the /api/chat endpoint expects
 	 * @param array  $opts      ['temperature' => float, 'timeout' => int, 'api_url' => string,
 	 *                          'think' => bool,        ask thinking models to reason (Ollama 'think')
 	 *                          'stream' => bool,       use the streaming endpoint (default: with on_progress)
@@ -558,7 +774,10 @@ class language_model_ollama implements language_model_interface {
 			],
 		];
 		if (!empty($tools)) {
-			$data['tools'] = $tools;
+			$payload_tools = $this->normalize_tools($tools);
+			if (!empty($payload_tools)) {
+				$data['tools'] = $payload_tools;
+			}
 		}
 		//ask thinking models to reason (ignored by models without thinking)
 		if (!empty($opts['think'])) {
@@ -599,7 +818,11 @@ class language_model_ollama implements language_model_interface {
 			CURLOPT_TIMEOUT => $opts['timeout'] ?? 300,
 			CURLOPT_HTTPHEADER => array(
 				"Content-Type: application/json"
-			)
+			),
+			//Verify the TLS peer certificate (credentials must not traverse
+			//unverified TLS)
+			CURLOPT_SSL_VERIFYPEER => true,
+			CURLOPT_SSL_VERIFYHOST => 2
 		]);
 
 		// Execute the request
@@ -835,7 +1058,11 @@ class language_model_ollama implements language_model_interface {
 			CURLOPT_TIMEOUT => $opts['timeout'] ?? 300,
 			CURLOPT_HTTPHEADER => array(
 				"Content-Type: application/json"
-			)
+			),
+			//Verify the TLS peer certificate (credentials must not traverse
+			//unverified TLS)
+			CURLOPT_SSL_VERIFYPEER => true,
+			CURLOPT_SSL_VERIFYHOST => 2
 		]);
 
 		$response = curl_exec($ch);
@@ -906,6 +1133,46 @@ class language_model_ollama implements language_model_interface {
 	}
 
 	/**
+	 * normalize_tools
+	 * Normalize tool definitions to Ollama's flat shape
+	 * (['name', 'description', 'parameters']): OpenAI-style entries
+	 * (['type' => 'function', 'function' => [...]]) are flattened, flat
+	 * entries pass through, anything unrecognized is dropped. This keeps
+	 * the canonical tool format (OpenAI function form) for all callers —
+	 * engine-specific translation belongs here, not in the caller.
+	 *
+	 * @param array|null $tools tool definitions in either form
+	 * @return array|null the flat Ollama 'tools' array, or null when empty
+	 */
+	private function normalize_tools(?array $tools): ?array {
+		if (empty($tools)) {
+			return null;
+		}
+		$out = [];
+		foreach ($tools as $t) {
+			if (!is_array($t)) {
+				continue;
+			}
+			$fn = $t['function'] ?? null;
+			if (is_array($fn) && isset($fn['name'])) {
+				//OpenAI function form
+				$out[] = [
+					'name' => (string)$fn['name'],
+					'description' => (string)($fn['description'] ?? ''),
+					'parameters' => $fn['parameters'] ?? ['type' => 'object', 'properties' => new stdClass()],
+				];
+			}
+			elseif (isset($t['name'])) {
+				//already flat (Ollama form): fill the optional keys
+				$t['description'] ??= '';
+				$t['parameters'] ??= ['type' => 'object', 'properties' => new stdClass()];
+				$out[] = $t;
+			}
+		}
+		return $out === [] ? null : $out;
+	}
+
+	/**
 	 * match_tool_name
 	 * Some models stream a tool call with an empty name (Ollama 0.32.x).
 	 * When that happens, pick the provided tool whose parameter names best
@@ -946,232 +1213,6 @@ class language_model_ollama implements language_model_interface {
 			}
 		}
 		return $best;
-	}
-
-	/**
-	 * Parses a user prompt to detect a "read/open" intent and extract an optional URL.
-	 *
-	 * @param string $prompt       The raw user input text.
-	 * @param string|null $language ISO 639-1 code, or null to auto-detect.
-	 * @return array{
-	 *     intent: bool,
-	 *     url: string|null,
-	 *     language: string,
-	 *     matched_keywords: string[]
-	 * }
-	 */
-	public function parse_read_prompt(string $prompt, ?string $language = null): array {
-		$result = [
-			'intent'           => false,
-			'url'              => null,
-			'language'         => $language ?? 'auto',
-			'matched_keywords' => [],
-		];
-
-		if (trim($prompt) === '') {
-			return $result;
-		}
-
-		// Determine the language to use
-		$language = $language ?? $this->detect_language($prompt);
-		$result['language'] = $language;
-
-		// Collect keywords for that language (with fallbacks)
-		$keywords = $this->get_intent_keywords($language);
-
-		// Detect read, open, view intent words
-		$result['matched_keywords'] = $this->find_intent_keywords($prompt, $keywords);
-
-		// Language heuristics are imperfect, so if the detected language
-		// produced no match, fall back to the other known languages
-		if (empty($result['matched_keywords'])) {
-			foreach (['en', 'es', 'fr', 'de', 'it', 'pt', 'zh', 'ja', 'ko', 'nl'] as $fallback) {
-				if ($fallback === $language) {
-					continue;
-				}
-				$matches = $this->find_intent_keywords($prompt, $this->get_intent_keywords($fallback));
-				if (!empty($matches)) {
-					$result['matched_keywords'] = $matches;
-					$result['language'] = $fallback;
-					break;
-				}
-			}
-		}
-
-		if (empty($result['matched_keywords'])) {
-			return $result; // No intent detected
-		}
-
-		$result['intent'] = true;
-
-		// Extract an optional URL
-		$result['url'] = $this->extract_url($prompt);
-
-		return $result;
-	}
-
-	/**
-	 * Language-specific keyword sets (lowercase for matching)
-	 *
-	 * @return string[]  Regex-safe keyword patterns for the given language.
-	 */
-	public function get_intent_keywords(string $language): array {
-		$sets = [
-			'en' => [
-				'\bread\b', '\bopen\b', '\bview\b', '\blook at\b',
-				'\bcheck out\b', '\bbrowse\b', '\bshow me\b', '\bfetch\b',
-				'\bload\b', '\bdisplay\b', '\bget\b', '\bvisit\b',
-				'\bsee\b', '\bshow\b', '\bpull\b', '\bfetch me\b',
-			],
-			'es' => [
-				'\blee\b', '\bleer\b', '\babre\b', '\babrir\b',
-				'\bmira\b', '\bver\b', '\bvisita\b', '\bcarga\b',
-				'\bmostrame\b', '\bmuéstrame\b', '\bobtén\b', '\bobtener\b',
-				'\brecupera\b', '\brecuperar\b', '\bdescarga\b', '\btrae\b',
-			],
-			'fr' => [
-				'\blis\b', '\blire\b', '\bouvre\b', '\bouvrir\b',
-				'\bregarde\b', '\bvoir\b', '\bvisite\b', '\bcharge\b',
-				'\bmontre\b', '\bmoi\b', '\brécupère\b', '\brobtenir\b',
-				'\bdescends\b', '\bva voir\b', '\bregarde ce\b',
-			],
-			'de' => [
-				'\blies\b', '\blesen\b', '\böffne\b', '\böffnen\b',
-				'\bschau\b', '\banschau\b', '\bbesuche\b', '\blade\b',
-				'\bzeige\b', '\bmir\b', '\bhole\b', '\bholen\b',
-				'\bhole dir\b', '\bholt\b', '\brufe auf\b',
-			],
-			'it' => [
-				'\bleggi\b', '\bleggere\b', '\bapri\b', '\baprire\b',
-				'\bguarda\b', '\bvedi\b', '\bvisita\b', '\bcarica\b',
-				'\bmostrami\b', '\bottenere\b', '\bobtieni\b', '\brecupera\b',
-			],
-			'pt' => [
-				'\bleia\b', '\bler\b', '\babra\b', '\babrir\b',
-				'\bveja\b', '\bver\b', '\bvisite\b', '\bcarregue\b',
-				'\bmostra\b', '\bobtenha\b', '\bobter\b', '\brecupere\b',
-				'\bbusca\b',
-			],
-			'zh' => [
-				'读取', '打开', '查看', '看看', '浏览',
-				'获取', '加载', '显示', '访问', '拉取',
-			],
-			'ja' => [
-				'読み取る', '開く', '見る', '閲覧する',
-				'取得する', '表示する', '訪れる', '見せて',
-			],
-			'ko' => [
-				'읽어', '열어', '보기', '열람', '조회',
-				'가져오', '표시', '방문',
-			],
-			'nl' => [
-				'\bles\b', '\blesen\b', '\bopen\b', '\bopener\b',
-				'\bek\bbekijk\b', '\bekken\b', '\bzoek\b', '\bhaal\b',
-				'\btoon\b', '\btonen\b', '\bbezoek\b', '\blaad\b',
-			],
-		];
-
-		// Fallback: English keywords if language not in our list
-		return $sets[$language] ?? $sets['en'];
-	}
-
-	/**
-	 * Find which intent keywords appear in the prompt (case-insensitive).
-	 *
-	 * @param string[] $keywords  Array of regex fragments.
-	 * @return string[]           Human-readable matched terms.
-	 */
-	public function find_intent_keywords(string $text, array $keywords): array {
-		$matches = [];
-
-		foreach ($keywords as $pattern) {
-			// Wrap in a non-capturing group and anchor for word-boundary CJK
-			$regex = '/(?<=^|[\s.,!?;])' . $pattern . '(?=[\s.,!?;:)]|$)/iu';
-
-			if (preg_match($regex, $text, $m)) {
-				$matches[] = $m[0];
-			}
-		}
-
-		return $matches;
-	}
-
-	/**
-	 * Extract the first valid URL found in the text.
-	 * Supports http(s), ftp, and protocol-less domains.
-	 *
-	 * Normalizes to https:// if no scheme is present.
-	 * @param string $text  Input text to search for a URL.
-	 * @return string|null  The first matched URL, or null if none found.
-	 */
-	public function extract_url(string $text): ?string	{
-		$pattern = '/
-			(?:
-				(?:https?|ftp):\/\/
-				(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}
-				(?:\/[^\s<>"\'|^`]*)?
-			)
-			|
-			(?:
-				(?<![\w.-])
-				(?:www\.)?
-				(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}
-				(?:\/[^\s<>"\'|^`]*)?
-			)
-		/ix';
-
-		if (preg_match($pattern, $text, $m)) {
-			$url = $m[0];
-
-			// Normalise: if no scheme, prepend https://
-			if (!preg_match('/^[a-z]+:\/\//i', $url)) {
-				$url = 'https://' . $url;
-			}
-
-			return $url;
-		}
-
-		return null;
-	}
-
-	/**
-	 * Extract all valid URLs found in the text.
-	 * The Ollama engine uses the first URL only.
-	 *
-	 * @return string[] Array of normalised URLs (https:// prepended when missing)
-	 */
-	public function extract_urls(string $text): array {
-		$url = $this->extract_url($text);
-		return $url !== null ? [$url] : [];
-	}
-
-	// ---------------------------------------------------------------------------
-	// Simple language auto-detection (character-set heuristics)
-	// ---------------------------------------------------------------------------
-	public function detect_language(string $text): string {
-		// Strip URLs / domain-like tokens first, since TLDs (e.g. .com, .de, .pt)
-		// otherwise cause false positives in the word-based heuristics
-		$text = preg_replace('/[a-z0-9-]+(?:\\.[a-z0-9-]+)*\\.[a-z]{2,}(?:\\/[^\\s]*)?/i', ' ', $text);
-
-		$checks = [
-			'zh' => '/[\x{4e00}-\x{9fff}]/u',
-			'ja' => '/[\x{3040}-\x{309f}\x{30a0}-\x{30ff}]/u',
-			'ko' => '/[\x{ac00}-\x{d7af}]/u',
-			'de' => '/(ä|ö|ü|ß)/iu',
-			'fr' => '/(\bje\b|\bvous\b|\bles\b|\bune\b|\bêtre\b|é|à|ç)/iu',
-			'es' => '/(\blos\b|\bunas\b|\bcon\b|\bpor\b|\bqué\b|ñ)/iu',
-			'pt' => '/(\bos\b|\bumas\b|\bcom\b|\bpelo\b|\bé\b|\bvocê\b)/iu',
-			'it' => '/(\bel\b|\bli\b|\bcon\b|\bdella\b|\bessere\b)/iu',
-			'nl' => '/(\bhet\b|\bmet\b|\bvoor\b|\bde\b|\ben\b)/iu',
-		];
-
-		foreach ($checks as $lang => $regex) {
-			if (preg_match($regex, $text)) {
-				return $lang;
-			}
-		}
-
-		return 'en'; // default fallback
 	}
 
 }

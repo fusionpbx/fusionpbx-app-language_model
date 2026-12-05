@@ -2,13 +2,28 @@
 
 //define the template class
 interface language_model_interface {
-	//public function set_source_language_model(string $source_language_model);
-	//public function set_target_language_model(string $target_language_model);
+
+	/**
+	 * get_models — the models the engine's server offers.
+	 * On success: a list of ['model' => <name>] entries.
+	 * On failure: ['error' => <message>] with a flat string message
+	 * (callers check isset($models['error']) before iterating).
+	 */
 	public function get_models() : array;
+
+	/**
+	 * request — single-prompt completion (the legacy request path).
+	 * Non-streaming: returns the model's reply as a plain string, or ''
+	 * on any failure (transport error, undecodable body, API error) —
+	 * callers must not expect envelopes, false, or error text.
+	 * Streaming: the engine echoes the raw stream to the output; the
+	 * return value is unused.
+	 */
 	public function request(string $model, array $content);
 
 	// Multi-message chat with optional tool calling (streaming + thinking
-	// where the engine supports it — the ollama engine does).
+	// where the engine supports it: every engine except language_model_local;
+	// the OpenAI-compatible engines share language_model_openai_compat).
 	// $messages: array of ['role','content','name'?,'tool_calls'?,'images'?] (Ollama /api/chat format)
 	// $tools: array of tool schemas (Ollama 'tools' format) or null
 	// $opts: ['temperature' => float, 'timeout' => int, 'api_url' => string,

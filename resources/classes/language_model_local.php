@@ -22,6 +22,12 @@ class language_model_local implements language_model_interface {
 
 	// Callback function to handle streaming data
 	private function stream_callback($ch, $data) {
+		//the Stop button aborts the browser's fetch: when the client is
+		//gone, abort the curl transfer (returning 0) — the closed connection
+		//makes the model server cancel the generation
+		if (connection_aborted()) {
+			return 0;
+		}
 		// Process the data here (e.g., echo or write to a file)
 		echo $data; // Example: output the data as it is received
 		flush(); // Make sure the output is sent immediately
@@ -52,22 +58,20 @@ class language_model_local implements language_model_interface {
 
 		// Set curl options
 		curl_setopt($ch, CURLOPT_URL, $api_url);
-		if (!empty($json_data)) {
-			curl_setopt($ch, CURLOPT_POST, true);
-			curl_setopt($ch, CURLOPT_POSTFIELDS, $json_data);
-		}
 		curl_setopt($ch, CURLOPT_HTTPHEADER, array(
 			"Content-Type: application/json"
 		));
+		//Verify the TLS peer certificate (credentials must not traverse
+		//unverified TLS)
+		curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+		curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
 
 		// Set timeouts
 		curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
 		curl_setopt($ch, CURLOPT_TIMEOUT, 5);
 
 		// Enable verbose output for debugging
-		curl_setopt($ch, CURLOPT_VERBOSE, true);
-		//$verbose_Log = fopen("curl_verbose_log.txt", "w");
-		//curl_setopt($ch, CURLOPT_STDERR, $verbose_Log);
+		//Verbose output stays off: it would echo the request headers (including the Authorization header) into the web-server error log
 
 		curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 
@@ -77,14 +81,9 @@ class language_model_local implements language_model_interface {
 		// Check for errors
 		if (curl_errno($ch)) {
 			$response = [];
-			$response['error']['error_message'] = curl_error($ch)."\n";
-			$response['error']['error_code'] = curl_errno($ch)."\n";
+			$response['error'] = curl_error($ch) . ' (' . curl_errno($ch) . ')';
 			return $response;
 		}
-
-		// Output debugging info
-		//echo "Debug Info:\n";
-		//print_r($debug_info);
 
 		// Output raw response
 		// echo "\nRaw Response:\n" . $response . "\n";
@@ -113,7 +112,6 @@ class language_model_local implements language_model_interface {
 		unset($ch);
 
 		// Close verbose log file
-		//fclose($verbose_Log);
 
 		return $response;
 	}
@@ -185,7 +183,6 @@ $stream = false;
         }
 
 		// Debug info
-		//file_put_contents('/tmp/request.log', implode(' ', $data));
 
 		// Convert data to JSON
 		if (!empty($data)) {
@@ -204,25 +201,22 @@ $stream = false;
 		curl_setopt($ch, CURLOPT_HTTPHEADER, array(
 			"Content-Type: application/json"
 		));
+		//Verify the TLS peer certificate (credentials must not traverse
+		//unverified TLS)
+		curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+		curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
 
 		// Set timeouts
 		curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
 		curl_setopt($ch, CURLOPT_TIMEOUT, 300);
 
 		// Enable verbose output for debugging
-		curl_setopt($ch, CURLOPT_VERBOSE, true);
-		//$verbose_Log = fopen("curl_verbose_log.txt", "w");
-		//curl_setopt($ch, CURLOPT_STDERR, $verbose_Log);
+		//Verbose output stays off: it would echo the request headers (including the Authorization header) into the web-server error log
 
 		// Stream the response
 		if ($stream) {
 			curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
 			curl_setopt($ch, CURLOPT_WRITEFUNCTION, array($this, 'stream_callback'));
-			//curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $data) {
-			//	echo $data;
-			//	flush();
-			//	ob_flush();
-			//});
 		} else {
 			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 		}
@@ -245,16 +239,10 @@ $stream = false;
 			if (curl_errno($ch)) {
 				echo "error ". curl_error($ch)."\n";
 				echo "error code ".curl_errno($ch)."\n";
-				return false;
+				return ''; //contract: '' on failure (transport error)
 			}
 
-			// Output debugging info
-			//echo "Debug Info:\n";
-			//print_r($debug_info);
-
 			// Output raw response
-			//echo "\nRaw Response:\n" . $response . "\n";
-			//exit;
 
 			// Decode and display JSON response if valid
 			if (json_last_error() === JSON_ERROR_NONE) {
@@ -268,31 +256,12 @@ $stream = false;
 
 			// Check for JSON error
 			if (json_last_error() !== JSON_ERROR_NONE) {
-				$response = "JSON Decode Error: " . json_last_error_msg() . "\n";
+				$response = ''; //contract: '' on failure (undecodable body)
 			}
 		}
 
 		// Close curl session
 		unset($ch);
-
-		//close verbose log file
-		//fclose($verbose_Log);
-
-		/*
-		// show the result when there is an error
-		if ($http_code == 200) {
-			$response_array = json_decode($response, true);
-			return urldecode($response_array['data']['translations'][0]['translatedText']);
-		}
-		else {
-			echo "error ".$error."\n";
-			echo "http_code ".$http_code."\n";
-			if (strlen($response) < 500) {
-				view_array(json_decode($response, true));
-			}
-			exit;
-		}
-		*/
 
 		return $response;
 	}
@@ -326,7 +295,7 @@ $stream = false;
 			'completion_tokens' => 0,
 			'eval_duration' => 0,
 			'total_duration' => 0,
-			'error' => 'the ' . __CLASS__ . ' engine does not support chat with tool calling; use the ollama engine',
+			'error' => 'the ' . __CLASS__ . ' engine does not support chat with tool calling',
 		];
 	}
 

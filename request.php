@@ -41,14 +41,15 @@ require_once "resources/check_auth.php";
 
 // Check permissions
 if (!permission_exists('language_model_view')) {
-	echo "access denied";
+	//JSON so the frontend's stream parser can render it (plain text is skipped)
+	echo json_encode(['error' => 'access denied']);
 	exit;
 }
 
 // Validate the token to prevent CSRF
 $object = new token;
 if (!$object->validate('language_model_request')) {
-	echo "access denied";
+	echo json_encode(['error' => 'access denied']);
 	exit;
 }
 
@@ -70,7 +71,6 @@ ob_implicit_flush(true);
 // Get the form values
 $model = $_REQUEST['model'] ?? '';
 $request_text = $_REQUEST['request_text'] ?? '';
-$stream = $_REQUEST['stream'];
 
 // Convert the stream value to boolean
 if (isset($_REQUEST['stream']) && $_REQUEST['stream'] === 'true') {
@@ -87,18 +87,18 @@ if (permission_exists('language_model_upload') && !empty($_FILES['file']['tmp_na
 	$file = $_FILES['file'];
 
 	if ($file['error'] !== UPLOAD_ERR_OK) {
-		echo "File upload error: " . $file['error'];
+		echo json_encode(['error' => 'File upload error: ' . $file['error']]);
 		exit;
 	}
 
 	// Verify that the upload is a real image within a sane size limit
 	if ($file['size'] > 10485760) {
-		echo "File upload error: file too large";
+		echo json_encode(['error' => 'File upload error: file too large (10 MB max)']);
 		exit;
 	}
 	$image_info = @getimagesize($file['tmp_name']);
 	if ($image_info === false) {
-		echo "File upload error: not a valid image";
+		echo json_encode(['error' => 'File upload error: not a valid image']);
 		exit;
 	}
 
@@ -114,5 +114,7 @@ else {
 }
 
 if (!$stream) {
-	echo $response;
+	//wrap in the envelope the frontend's line parser expects (data.response);
+	//request() returns plain model text ('' on failure) per the interface contract
+	echo json_encode(['response' => (string)$response]);
 }

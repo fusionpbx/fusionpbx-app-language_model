@@ -3,8 +3,16 @@
 /**
  * language_model_openai class
  *
+ * Chat (including tool calling) is implemented by the shared
+ * OpenAI-compatible base class; this engine adds the configured
+ * api_url/api_key/api_model defaults.
  */
-class language_model_openai implements language_model_interface {
+//shared OpenAI-compatible chat implementation (loaded explicitly so a
+//stale autoloader cache in the web context cannot hide the new file)
+if (!class_exists('language_model_openai_compat')) {
+	require_once __DIR__ . '/language_model_openai_compat.php';
+}
+class language_model_openai extends language_model_openai_compat implements language_model_interface {
 
 	private $api_key;
 	public $api_url;
@@ -32,31 +40,17 @@ class language_model_openai implements language_model_interface {
 
 	// Callback function to handle streaming data
 	private function stream_callback($ch, $data) {
+		//the Stop button aborts the browser's fetch: when the client is
+		//gone, abort the curl transfer (returning 0) — the closed connection
+		//makes the model server cancel the generation
+		if (connection_aborted()) {
+			return 0;
+		}
 		// Process the data here (e.g., echo or write to a file)
 		echo $data; // Example: output the data as it is received
 		flush(); // Make sure the output is sent immediately
 		ob_flush();
 		return strlen($data); // Return the length of the data processed
-	}
-
-	/**
-	 * Write a debug message to the language_model log file.
-	 */
-	private function debug_log(string $message): void {
-		$log_file = '/var/log/fusionpbx/language_model_debug.log';
-		$timestamp = date('Y-m-d H:i:s');
-		$line = "[{$timestamp}] [openai] {$message}" . PHP_EOL;
-
-		// Ensure the log directory exists (not world-writable)
-		$dir = dirname($log_file);
-		if (!is_dir($dir)) {
-			@mkdir($dir, 0755, true);
-		}
-		@chmod($dir, 0755);
-
-		// Prompts may contain personal data: keep the log owner/group readable only
-		@file_put_contents($log_file, $line, FILE_APPEND | LOCK_EX);
-		@chmod($log_file, 0640);
 	}
 
 	/**
@@ -91,7 +85,7 @@ class language_model_openai implements language_model_interface {
 		// IPv6 checks: ::1, fe80::/10, fc00::/7 and IPv4-mapped forms
 		if (strlen($packed) === 16) {
 			$first_byte = unpack('C', $packed)[1];
-			$second_byte = unpack('C', $packed, 1)[2];
+			$second_byte = unpack('C2', $packed)[2];
 			$is_loopback = ($packed === inet_pton('::1'));
 			$is_link_local = ($first_byte === 0xfe && ($second_byte & 0xc0) === 0x80);
 			$is_unique_local = (($first_byte & 0xfe) === 0xfc);
@@ -106,39 +100,56 @@ class language_model_openai implements language_model_interface {
 
 		// IPv4 checks (also reached for unmapped IPv4-mapped IPv6 addresses)
 		if (strlen($packed) === 4) {
-			// 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 0.0.0.0/8
+			// 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 0.0.0.0/8, 100.64.0.0/10
 			$first_octet = unpack('C', $packed)[1];
-			$second_octet = unpack('C', $packed, 1)[2];
+			$second_octet = unpack('C2', $packed)[2];
 			if ($first_octet === 10
 				|| ($first_octet === 172 && $second_octet >= 16 && $second_octet <= 31)
 				|| ($first_octet === 192 && $second_octet === 168)
 				|| $first_octet === 127
 				|| ($first_octet === 169 && $second_octet === 254)
+				|| ($first_octet === 100 && $second_octet >= 64 && $second_octet <= 127)
 				|| $first_octet === 0) {
 				return '';
 			}
 		}
 
 		// Build the full URL with the resolved IP to prevent DNS-rebinding between check and fetch
-		$replacement = $ip . ':' . ($parsed['port'] ?? ($parsed['scheme'] === 'https' ? 443 : 80));
-		$safe_url = str_replace($parsed['host'], $ip, $url);
+		//CURLOPT_RESOLVE takes an array of "HOST:PORT:IP" entries (a string is a
+		//TypeError and an "IP:PORT" entry alone cannot be parsed, which silently
+		//disabled the pinning that prevents DNS rebinding)
+		$replacement = [$parsed['host'] . ':' . ($parsed['port'] ?? ($parsed['scheme'] === 'https' ? 443 : 80)) . ':' . $ip];
+		//Keep the hostname in the URL (an IP-substituted URL breaks TLS: no SNI
+		//and the certificate would not match the host), and pin the checked IP
+		//with CURLOPT_RESOLVE below so curl cannot re-resolve to another address
+		$safe_url = $url;
 
-		// If HTTPS, we need to set the Host header since the URL IP won't match the cert
 		$headers = [];
-		if (strtolower($parsed['scheme']) === 'https') {
-			$host_header = $parsed['host'] . (isset($parsed['port']) ? ':' . $parsed['port'] : '');
-			$headers[] = "Host: $host_header";
-			// Disable cert verification against IP (we validate the host via SNI below)
-			// Alternatively, skip IP-substitution for HTTPS and rely on the SSRF check above.
-			// For simplicity and safety, revert to original URL for HTTPS:
-			$safe_url = $url;
-		}
+
+		//Count the bytes as they arrive and abort when over the limit:
+		//CURLOPT_MAXFILESIZE only applies when the server sends Content-Length, so a
+		//chunked response (no header) would otherwise be read into memory without any
+		//limit
+		$bytes = 0;
+		$over_limit = false;
+		$content = '';
+		$writer = function ($ch, $data) use (&$bytes, &$over_limit, &$content, $max_bytes) {
+			$bytes += strlen($data);
+			if ($bytes > $max_bytes) {
+				$over_limit = true;
+				return 0; //abort the transfer
+			}
+			$content .= $data;
+			return strlen($data);
+		};
 
 		// Fetch with curl
 		$ch = curl_init();
 		curl_setopt_array($ch, [
 			CURLOPT_URL => $safe_url,
-			CURLOPT_RETURNTRANSFER => true,
+			CURLOPT_RESOLVE => $replacement,	// Pin the resolved IP (prevents DNS-rebinding bypass)
+			CURLOPT_RETURNTRANSFER => false,
+			CURLOPT_WRITEFUNCTION => $writer,	// Enforce the size cap on chunked responses too
 			CURLOPT_FOLLOWLOCATION => false,	// No redirects (prevents bypass)
 			CURLOPT_CONNECTTIMEOUT => 5,
 			CURLOPT_TIMEOUT => 15,
@@ -148,14 +159,14 @@ class language_model_openai implements language_model_interface {
 			CURLOPT_SSL_VERIFYHOST => 2,
 		]);
 
-		$content = curl_exec($ch);
-		if (curl_errno($ch)) {
-			curl_close($ch);
+		curl_exec($ch);
+		if ($over_limit || curl_errno($ch)) {
+			unset($ch);
 			return '';
 		}
 
 		$http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-		curl_close($ch);
+		unset($ch);
 
 		if ($http_code < 200 || $http_code >= 300) {
 			return '';
@@ -213,34 +224,6 @@ class language_model_openai implements language_model_interface {
 		return !empty($urls) ? $urls[0] : null;
 	}
 
-	/**
-	 * Parse a prompt for a "read this URL" intent.
-	 * The OpenAI engine treats any URL found in the prompt as read intent.
-	 *
-	 * @param string      $prompt   User prompt text
-	 * @param string|null $language ISO 639-1 code, or null to auto-detect
-	 *
-	 * @return array intent, url, language and matched_keywords
-	 */
-	/**
-	 * chat
-	 * This engine does not support tool-calling chat; the agent_code service
-	 * requires the ollama engine.
-	 */
-	public function chat(string $model, array $messages, ?array $tools = null, array $opts = []): array {
-		return [
-			'ok' => false,
-			'content' => '',
-			'tool_calls' => [],
-			'thinking' => '',
-			'prompt_tokens' => 0,
-			'completion_tokens' => 0,
-			'eval_duration' => 0,
-			'total_duration' => 0,
-			'error' => 'the ' . __CLASS__ . ' engine does not support chat with tool calling; use the ollama engine',
-		];
-	}
-
 	public function parse_read_prompt(string $prompt, ?string $language = null): array {
 		$url = $this->extract_url($prompt);
 
@@ -265,6 +248,69 @@ class language_model_openai implements language_model_interface {
 	// The OpenAI engine does not auto-detect the language
 	public function detect_language(string $text): string {
 		return 'en';
+	}
+
+	/**
+	 * Write a debug message to the language_model log file.
+	 *
+	 * Opt-in: prompts may contain personal data, so nothing is written
+	 * unless the language_model.debug_log setting is enabled. The log is a
+	 * single file capped at 5 MB (one generation of history).
+	 */
+	private function debug_log(string $message): void {
+		global $settings;
+
+		$debug_enabled = (string)$settings->get('language_model', 'debug_log', 'false');
+		if (!in_array(strtolower($debug_enabled), ['true', 't', '1', 'yes'], true)) {
+			return;
+		}
+
+		$log_file = '/var/log/fusionpbx/language_model_debug.log';
+		$timestamp = date('Y-m-d H:i:s');
+		$line = "[{$timestamp}] [openai] {$message}" . PHP_EOL;
+
+		// Ensure the log directory exists (not world-writable)
+		$dir = dirname($log_file);
+		if (!is_dir($dir)) {
+			@mkdir($dir, 0755, true);
+		}
+		@chmod($dir, 0755);
+
+		//single-generation rotation: start over once the file reaches 5 MB
+		if (@filesize($log_file) >= 5242880) {
+			@unlink($log_file);
+		}
+
+		// Prompts may contain personal data: keep the log owner/group readable only
+		@file_put_contents($log_file, $line, FILE_APPEND | LOCK_EX);
+		@chmod($log_file, 0640);
+	}
+
+	/**
+	 * Parse a prompt for a "read this URL" intent.
+	 * The OpenAI engine treats any URL found in the prompt as read intent.
+	 *
+	 * @param string      $prompt   User prompt text
+	 * @param string|null $language ISO 639-1 code, or null to auto-detect
+	 *
+	 * @return array intent, url, language and matched_keywords
+	 */
+	/**
+	 * chat
+	 * Multi-message chat with tool calling on any OpenAI-compatible
+	 * /v1/chat/completions server. The shared implementation does the
+	 * request; this engine injects its configured api_url/api_key/api_model
+	 * when the caller did not override them, then delegates.
+	 */
+	public function chat(string $model, array $messages, ?array $tools = null, array $opts = []): array {
+		if (empty($opts['api_url'])) {
+			$opts['api_url'] = $this->api_url;
+		}
+		$opts['api_key'] = $opts['api_key'] ?? $this->api_key;
+		if ($model === '' && empty($opts['api_model'])) {
+			$opts['api_model'] = $this->api_model;
+		}
+		return parent::chat($model, $messages, $tools, $opts);
 	}
 
 	public function get_models() : array {
@@ -297,14 +343,17 @@ class language_model_openai implements language_model_interface {
 			'Content-Type: application/json'
 		));
 
+		//Verify the TLS peer certificate (the Bearer key must not traverse
+		//unverified TLS)
+		curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+		curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+
 		// Set timeouts
 		curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
 		curl_setopt($ch, CURLOPT_TIMEOUT, 5);
 
 		// Enable verbose output for debugging
-		curl_setopt($ch, CURLOPT_VERBOSE, true);
-		//$verbose_Log = fopen("curl_verbose_log.txt", "w");
-		//curl_setopt($ch, CURLOPT_STDERR, $verbose_Log);
+		//Verbose output stays off: it would echo the request headers (including the Authorization header) into the web-server error log
 
 		curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 
@@ -313,19 +362,12 @@ class language_model_openai implements language_model_interface {
 
 		// Check for errors
 		if (curl_errno($ch)) {
-			$response['error']['error_message'] = curl_error($ch)."\n";
-			$response['error']['error_code'] = curl_errno($ch)."\n";
+			$response['error'] = curl_error($ch) . ' (' . curl_errno($ch) . ')';
 			unset($ch);
 			return $response;
 		}
 
-		// Output debugging info
-		//echo "Debug Info:\n";
-		//print_r($debug_info);
-
 		// Output raw response
-		//echo "\nRaw Response:\n" . $response_body . "\n";
-		//exit;
 
 		// Decode the JSON response
 		$decoded_response = json_decode($response_body, true);
@@ -357,7 +399,6 @@ class language_model_openai implements language_model_interface {
 		unset($ch);
 
 		// Close verbose log file
-		//fclose($verbose_Log);
 
 		return $response;
 	}
@@ -464,30 +505,9 @@ class language_model_openai implements language_model_interface {
 
 		// Prepare the request
 		$data['model'] = $this->api_model;
-		//$data['messages'][0]['role'] = 'developer';
-		//$data['messages'][0]['content'] = '';
 		$data['messages'][0]['role'] = 'user';
 		$data['messages'][0]['content'] = $content['prompt'];
 		$data['stream'] = $stream;
-
-		/*
-		curl "https://api.openai.com/v1/chat/completions" \
-			-H "Content-Type: application/json" \
-			-H "Authorization: Bearer $OPENAI_API_KEY" \
-			-d '{
-				"model": "gpt-4.1",
-				"messages": [
-					{
-						"role": "developer",
-						"content": "Talk like a pirate."
-					},
-					{
-						"role": "user",
-						"content": "Are semicolons optional in JavaScript?"
-					}
-				]
-			}'
-		*/
 
 		// Convert data to JSON
 		$json_data = json_encode($data);
@@ -511,24 +531,22 @@ class language_model_openai implements language_model_interface {
 			'Content-Type: application/json'
 		));
 
+		//Verify the TLS peer certificate (the Bearer key must not traverse
+		//unverified TLS)
+		curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+		curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+
 		// Set timeouts
 		curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
 		curl_setopt($ch, CURLOPT_TIMEOUT, 300);
 
 		// Enable verbose output for debugging
-		curl_setopt($ch, CURLOPT_VERBOSE, true);
-		//$verbose_Log = fopen("curl_verbose_log.txt", "w");
-		//curl_setopt($ch, CURLOPT_STDERR, $verbose_Log);
+		//Verbose output stays off: it would echo the request headers (including the Authorization header) into the web-server error log
 
 		// Stream the response
 		if ($stream) {
 			curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
 			curl_setopt($ch, CURLOPT_WRITEFUNCTION, array($this, 'stream_callback'));
-			//curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $data) {
-			//	echo $data;
-			//	flush();
-			//	ob_flush();
-			//});
 		} else {
 			curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 		}
@@ -551,15 +569,10 @@ class language_model_openai implements language_model_interface {
 			if (curl_errno($ch)) {
 				echo "error ". curl_error($ch)."\n";
 				echo "error code ".curl_errno($ch)."\n";
-				return false;
+				return ''; //contract: '' on failure (transport error)
 			}
 
-			// Output debugging info
-			//echo "Debug Info:\n";
-			//print_r($debug_info);
-
 			// Output raw response
-			//echo "\nRaw Response:\n" . $response . "\n";
 
 			// Decode and display JSON response if valid
 			if (json_last_error() === JSON_ERROR_NONE) {
@@ -572,7 +585,7 @@ class language_model_openai implements language_model_interface {
 
 			// Check for JSON error
 			if (json_last_error() !== JSON_ERROR_NONE) {
-				$response = "JSON Decode Error: " . json_last_error_msg() . "\n";
+				$response = ''; //contract: '' on failure (undecodable body)
 			}
 
 			// Return response message content only
@@ -583,25 +596,6 @@ class language_model_openai implements language_model_interface {
 
 		// Close curl session
 		unset($ch);
-
-		//close verbose log file
-		//fclose($verbose_Log);
-
-		/*
-		// show the result when there is an error
-		if ($http_code == 200) {
-			$response_array = json_decode($response, true);
-			return urldecode($response_array['data']['translations'][0]['translatedText']);
-		}
-		else {
-			echo "error ".$error."\n";
-			echo "http_code ".$http_code."\n";
-			if (strlen($response) < 500) {
-				view_array(json_decode($response, true));
-			}
-			exit;
-		}
-		*/
 
 		return $response;
 	}

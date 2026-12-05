@@ -16,8 +16,16 @@
  * A model name from the models list (e.g. "gemini-2.5-flash-lite") can be
  * sent directly; "auto" lets InWorld pick the best model (smart routing).
  *
+ * Chat (including tool calling, when the routed model supports it) is
+ * implemented by the shared OpenAI-compatible base class; this engine adds
+ * the configured api_url/api_key/api_model defaults and the Basic auth.
  */
-class language_model_inworld implements language_model_interface {
+//shared OpenAI-compatible chat implementation (loaded explicitly so a
+//stale autoloader cache in the web context cannot hide the new file)
+if (!class_exists('language_model_openai_compat')) {
+	require_once __DIR__ . '/language_model_openai_compat.php';
+}
+class language_model_inworld extends language_model_openai_compat implements language_model_interface {
 
 	private $api_key;
 	public $api_url;
@@ -46,6 +54,12 @@ class language_model_inworld implements language_model_interface {
 
 	// Callback function to handle streaming data
 	private function stream_callback($ch, $data) {
+		//the Stop button aborts the browser's fetch: when the client is
+		//gone, abort the curl transfer (returning 0) — the closed connection
+		//makes the model server cancel the generation
+		if (connection_aborted()) {
+			return 0;
+		}
 		// Log the first chunk received so API errors are visible in the debug log
 		if (empty($this->stream_logged)) {
 			$this->stream_logged = true;
@@ -57,34 +71,6 @@ class language_model_inworld implements language_model_interface {
 		ob_flush();
 		return strlen($data); // Return the length of the data processed
 	}
-
-	/**
-	 * Write a debug message to the language_model log file.
-	 */
-	private function debug_log(string $message): void {
-		static $can_log = null;
-		$log_file = '/var/log/fusionpbx/language_model_debug.log';
-		if ($can_log === null) {
-			$can_log = is_file($log_file) ? is_writable($log_file) : is_writable(dirname($log_file));
-		}
-		if (!$can_log) {
-			return;
-		}
-		$timestamp = date('Y-m-d H:i:s');
-		$line = "[{$timestamp}] [inworld] {$message}" . PHP_EOL;
-
-		// Ensure the log directory exists (not world-writable)
-		$dir = dirname($log_file);
-		if (!is_dir($dir)) {
-			@mkdir($dir, 0755, true);
-		}
-		@chmod($dir, 0755);
-
-		// Prompts may contain personal data: keep the log owner/group readable only
-		@file_put_contents($log_file, $line, FILE_APPEND | LOCK_EX);
-		@chmod($log_file, 0640);
-	}
-
 	/**
 	 * Safely fetch content from a URL.
 	 * Only allows http/https, blocks private/internal addresses, enforces size limit.
@@ -117,7 +103,7 @@ class language_model_inworld implements language_model_interface {
 		// IPv6 checks: ::1, fe80::/10, fc00::/7 and IPv4-mapped forms
 		if (strlen($packed) === 16) {
 			$first_byte = unpack('C', $packed)[1];
-			$second_byte = unpack('C', $packed, 1)[2];
+			$second_byte = unpack('C2', $packed)[2];
 			$is_loopback = ($packed === inet_pton('::1'));
 			$is_link_local = ($first_byte === 0xfe && ($second_byte & 0xc0) === 0x80);
 			$is_unique_local = (($first_byte & 0xfe) === 0xfc);
@@ -132,39 +118,56 @@ class language_model_inworld implements language_model_interface {
 
 		// IPv4 checks (also reached for unmapped IPv4-mapped IPv6 addresses)
 		if (strlen($packed) === 4) {
-			// 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 0.0.0.0/8
+			// 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 0.0.0.0/8, 100.64.0.0/10
 			$first_octet = unpack('C', $packed)[1];
-			$second_octet = unpack('C', $packed, 1)[2];
+			$second_octet = unpack('C2', $packed)[2];
 			if ($first_octet === 10
 				|| ($first_octet === 172 && $second_octet >= 16 && $second_octet <= 31)
 				|| ($first_octet === 192 && $second_octet === 168)
 				|| $first_octet === 127
 				|| ($first_octet === 169 && $second_octet === 254)
+				|| ($first_octet === 100 && $second_octet >= 64 && $second_octet <= 127)
 				|| $first_octet === 0) {
 				return '';
 			}
 		}
 
 		// Build the full URL with the resolved IP to prevent DNS-rebinding between check and fetch
-		$replacement = $ip . ':' . ($parsed['port'] ?? ($parsed['scheme'] === 'https' ? 443 : 80));
-		$safe_url = str_replace($parsed['host'], $ip, $url);
+		//CURLOPT_RESOLVE takes an array of "HOST:PORT:IP" entries (a string is a
+		//TypeError and an "IP:PORT" entry alone cannot be parsed, which silently
+		//disabled the pinning that prevents DNS rebinding)
+		$replacement = [$parsed['host'] . ':' . ($parsed['port'] ?? ($parsed['scheme'] === 'https' ? 443 : 80)) . ':' . $ip];
+		//Keep the hostname in the URL (an IP-substituted URL breaks TLS: no SNI
+		//and the certificate would not match the host), and pin the checked IP
+		//with CURLOPT_RESOLVE below so curl cannot re-resolve to another address
+		$safe_url = $url;
 
-		// If HTTPS, we need to set the Host header since the URL IP won't match the cert
 		$headers = [];
-		if (strtolower($parsed['scheme']) === 'https') {
-			$host_header = $parsed['host'] . (isset($parsed['port']) ? ':' . $parsed['port'] : '');
-			$headers[] = "Host: $host_header";
-			// Disable cert verification against IP (we validate the host via SNI below)
-			// Alternatively, skip IP-substitution for HTTPS and rely on the SSRF check above.
-			// For simplicity and safety, revert to original URL for HTTPS:
-			$safe_url = $url;
-		}
+
+		//Count the bytes as they arrive and abort when over the limit:
+		//CURLOPT_MAXFILESIZE only applies when the server sends Content-Length, so a
+		//chunked response (no header) would otherwise be read into memory without any
+		//limit
+		$bytes = 0;
+		$over_limit = false;
+		$content = '';
+		$writer = function ($ch, $data) use (&$bytes, &$over_limit, &$content, $max_bytes) {
+			$bytes += strlen($data);
+			if ($bytes > $max_bytes) {
+				$over_limit = true;
+				return 0; //abort the transfer
+			}
+			$content .= $data;
+			return strlen($data);
+		};
 
 		// Fetch with curl
 		$ch = curl_init();
 		curl_setopt_array($ch, [
 			CURLOPT_URL => $safe_url,
-			CURLOPT_RETURNTRANSFER => true,
+			CURLOPT_RESOLVE => $replacement,	// Pin the resolved IP (prevents DNS-rebinding bypass)
+			CURLOPT_RETURNTRANSFER => false,
+			CURLOPT_WRITEFUNCTION => $writer,	// Enforce the size cap on chunked responses too
 			CURLOPT_FOLLOWLOCATION => false,	// No redirects (prevents bypass)
 			CURLOPT_CONNECTTIMEOUT => 5,
 			CURLOPT_TIMEOUT => 15,
@@ -174,14 +177,14 @@ class language_model_inworld implements language_model_interface {
 			CURLOPT_SSL_VERIFYHOST => 2,
 		]);
 
-		$content = curl_exec($ch);
-		if (curl_errno($ch)) {
-			curl_close($ch);
+		curl_exec($ch);
+		if ($over_limit || curl_errno($ch)) {
+			unset($ch);
 			return '';
 		}
 
 		$http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-		curl_close($ch);
+		unset($ch);
 
 		if ($http_code < 200 || $http_code >= 300) {
 			return '';
@@ -259,25 +262,6 @@ class language_model_inworld implements language_model_interface {
 		];
 	}
 
-	/**
-	 * chat
-	 * This engine does not support tool-calling chat; the agent_code service
-	 * requires the ollama engine.
-	 */
-	public function chat(string $model, array $messages, ?array $tools = null, array $opts = []): array {
-		return [
-			'ok' => false,
-			'content' => '',
-			'tool_calls' => [],
-			'thinking' => '',
-			'prompt_tokens' => 0,
-			'completion_tokens' => 0,
-			'eval_duration' => 0,
-			'total_duration' => 0,
-			'error' => 'the ' . __CLASS__ . ' engine does not support chat with tool calling; use the ollama engine',
-		];
-	}
-
 	// No intent keywords for the InWorld engine (all URLs are fetched)
 	public function get_intent_keywords(string $language): array {
 		return [];
@@ -291,6 +275,64 @@ class language_model_inworld implements language_model_interface {
 	// The InWorld engine does not auto-detect the language
 	public function detect_language(string $text): string {
 		return 'en';
+	}
+
+	/**
+	 * Write a debug message to the language_model log file.
+	 *
+	 * Opt-in: prompts may contain personal data, so nothing is written
+	 * unless the language_model.debug_log setting is enabled. The log is a
+	 * single file capped at 5 MB (one generation of history).
+	 */
+	private function debug_log(string $message): void {
+		global $settings;
+
+		$debug_enabled = (string)$settings->get('language_model', 'debug_log', 'false');
+		if (!in_array(strtolower($debug_enabled), ['true', 't', '1', 'yes'], true)) {
+			return;
+		}
+
+		$log_file = '/var/log/fusionpbx/language_model_debug.log';
+		$timestamp = date('Y-m-d H:i:s');
+		$line = "[{$timestamp}] [inworld] {$message}" . PHP_EOL;
+
+		// Ensure the log directory exists (not world-writable)
+		$dir = dirname($log_file);
+		if (!is_dir($dir)) {
+			@mkdir($dir, 0755, true);
+		}
+		@chmod($dir, 0755);
+
+		//single-generation rotation: start over once the file reaches 5 MB
+		if (@filesize($log_file) >= 5242880) {
+			@unlink($log_file);
+		}
+
+		// Prompts may contain personal data: keep the log owner/group readable only
+		@file_put_contents($log_file, $line, FILE_APPEND | LOCK_EX);
+		@chmod($log_file, 0640);
+	}
+
+	/**
+	 * chat
+	 * Multi-message chat with tool calling on the InWorld
+	 * OpenAI-compatible /v1/chat/completions endpoint. The shared
+	 * implementation does the request; this engine injects its configured
+	 * api_url/api_key/api_model when the caller did not override them and
+	 * selects HTTP Basic auth (the api_key is a base64 "username:password"
+	 * pair), then delegates.
+	 */
+	public function chat(string $model, array $messages, ?array $tools = null, array $opts = []): array {
+		if (empty($opts['api_url'])) {
+			$opts['api_url'] = $this->api_url;
+		}
+		$opts['api_key'] = $opts['api_key'] ?? $this->api_key;
+		if ($model === '' && empty($opts['api_model'])) {
+			$opts['api_model'] = $this->api_model;
+		}
+		//InWorld authenticates with HTTP Basic, not Bearer
+		$opts['auth'] = $opts['auth'] ?? 'basic';
+		return parent::chat($model, $messages, $tools, $opts);
 	}
 
 	public function get_models() : array {
@@ -339,8 +381,7 @@ class language_model_inworld implements language_model_interface {
 
 		// Check for errors
 		if (curl_errno($ch)) {
-			$response['error']['error_message'] = curl_error($ch)."\n";
-			$response['error']['error_code'] = curl_errno($ch)."\n";
+			$response['error'] = curl_error($ch) . ' (' . curl_errno($ch) . ')';
 			unset($ch);
 			return $response;
 		}
@@ -404,9 +445,10 @@ class language_model_inworld implements language_model_interface {
 			return '';
 		}
 
-		// Return a readable error when no API key is configured
+		//contract: '' on failure (the reason goes to the debug log when enabled)
 		if (empty($this->api_key)) {
-			return "InWorld API key is not configured\n";
+			$this->debug_log('request: InWorld API key is not configured');
+			return '';
 		}
 
 		// Set the default model
@@ -612,7 +654,7 @@ class language_model_inworld implements language_model_interface {
 			if (curl_errno($ch)) {
 				echo "error ". curl_error($ch)."\n";
 				echo "error code ".curl_errno($ch)."\n";
-				return false;
+				return ''; //contract: '' on failure (transport error)
 			}
 
 			// Decode and display JSON response if valid
@@ -620,17 +662,18 @@ class language_model_inworld implements language_model_interface {
 
 			// Check for JSON error
 			if (json_last_error() !== JSON_ERROR_NONE) {
-				$response = "JSON Decode Error: " . json_last_error_msg() . "\n";
+				$response = ''; //contract: '' on failure (undecodable body)
 			}
 
-			// Report API errors (invalid key, unknown model, ...) in a readable form
+			// Report API errors (invalid key, unknown model, ...) via the debug log;
+			// the contract for request() is '' on failure, never error text
 			if (json_last_error() === JSON_ERROR_NONE && is_array($decoded_response) && !empty($decoded_response['error'])) {
-				if (is_string($decoded_response['error'])) {
-					return $decoded_response['error'] . "\n";
+				$api_error = $decoded_response['error'];
+				if (is_array($api_error)) {
+					$api_error = (string)($api_error['message'] ?? '');
 				}
-				if (is_array($decoded_response['error']) && !empty($decoded_response['error']['message'])) {
-					return $decoded_response['error']['message'] . "\n";
-				}
+				$this->debug_log('request API error: ' . (string)$api_error);
+				return '';
 			}
 
 			// Return response message content only
