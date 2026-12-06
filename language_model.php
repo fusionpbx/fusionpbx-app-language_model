@@ -90,6 +90,8 @@ echo "	#response blockquote { margin: 0.4em 0; padding: 0 0.8em; border-left: 3p
 echo "	#response pre { margin: 0.4em 0; padding: 0.4em 0.6em; background: rgba(0, 0, 0, 0.04); border-radius: 3px; overflow-x: auto; }\n";
 echo "	#response table { border-collapse: collapse; margin: 0.4em 0; }\n";
 echo "	#response th, #response td { border: 1px solid #ccc; padding: 2px 6px; }\n";
+echo "	#model { max-width: 200px; }\n";
+echo "	.card { width: 100%; }\n";
 echo "</style>\n";
 
 // Show the content
